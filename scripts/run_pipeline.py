@@ -1,0 +1,118 @@
+"""End-to-end run: parse a corpus, extract features, cross-validate, report.
+
+    python scripts/run_pipeline.py --corpus data/demo
+    python scripts/run_pipeline.py --corpus data/raw/Pitt --out results/pitt
+
+Writes features.csv, cv_scores.csv, ablation.csv, contrasts.csv and
+importance.csv into the output directory.
+"""
+
+from __future__ import annotations
+
+import argparse
+import sys
+from pathlib import Path
+
+ROOT = Path(__file__).resolve().parents[1]
+sys.path.insert(0, str(ROOT))
+
+import pandas as pd  # noqa: E402
+
+from src.models.evaluate import (  # noqa: E402
+    LENGTH_FEATURES, ablate_feature_groups, build_dataset, cross_validate,
+    feature_columns, fit_and_explain, group_contrasts, make_models,
+)
+
+
+def main() -> int:
+    ap = argparse.ArgumentParser()
+    ap.add_argument("--corpus", default="data/demo",
+                    help="directory containing .cha files (searched recursively)")
+    ap.add_argument("--out", default="results", help="output directory")
+    ap.add_argument("--no-spacy", action="store_true",
+                    help="force the closed-class fallback instead of POS tagging")
+    ap.add_argument("--min-words", type=int, default=20)
+    ap.add_argument("--folds", type=int, default=5)
+    ap.add_argument("--repeats", type=int, default=4)
+    args = ap.parse_args()
+
+    corpus = (ROOT / args.corpus) if not Path(args.corpus).is_absolute() else Path(args.corpus)
+    outdir = (ROOT / args.out) if not Path(args.out).is_absolute() else Path(args.out)
+    outdir.mkdir(parents=True, exist_ok=True)
+
+    if not corpus.exists():
+        print(f"corpus not found: {corpus}")
+        print("For a runnable smoke test: python -m src.data.make_demo_corpus data/demo")
+        return 1
+
+    pd.set_option("display.width", 200, "display.max_columns", 50)
+
+    print(f"[1/5] parsing {corpus}")
+    df = build_dataset(corpus, use_spacy=not args.no_spacy, min_words=args.min_words)
+    n_ad = int((df["meta_label"] == 1).sum())
+    n_hc = int((df["meta_label"] == 0).sum())
+    n_par = df["participant"].nunique()
+    tagged = bool(df["has_spacy"].max()) if "has_spacy" in df else False
+    print(f"      {len(df)} transcripts / {n_par} participants "
+          f"({n_ad} AD, {n_hc} control), POS tagging: {'spaCy' if tagged else 'fallback'}")
+    if len(df) == n_par:
+        print("      note: one transcript per participant, so no repeat-visit leakage risk")
+
+    df.to_csv(outdir / "features.csv", index=False)
+    feats = feature_columns(df)
+    print(f"      {len(feats)} features -> {outdir / 'features.csv'}")
+
+    cv_kwargs = dict(n_splits=args.folds, n_repeats=args.repeats)
+
+    print("[2/5] cross-validating models (grouped by participant)")
+    rows = []
+    for name, model in make_models().items():
+        r = cross_validate(df, feats, model, name, **cv_kwargs)
+        rows.append(r.summary())
+        s = r.summary()
+        print(f"      {name:16} AUC {s['auc']:.3f} +/- {s['auc_sd']:.3f}   "
+              f"bal.acc {s['balanced_accuracy']:.3f}")
+
+    # The control that matters: how far does word count alone get you?
+    len_feats = [c for c in LENGTH_FEATURES if c in df.columns]
+    r_len = cross_validate(df, len_feats, make_models()["logreg_l2"],
+                           "length_only_baseline", **cv_kwargs)
+    rows.append(r_len.summary())
+    print(f"      {'length_only':16} AUC {r_len.summary()['auc']:.3f}  <- baseline to beat")
+
+    cv = pd.DataFrame(rows).sort_values("auc", ascending=False)
+    cv.to_csv(outdir / "cv_scores.csv", index=False)
+
+    print("[3/5] ablating feature groups")
+    abl = ablate_feature_groups(df, **cv_kwargs)
+    abl.to_csv(outdir / "ablation.csv", index=False)
+    print(abl[["model", "n_features", "auc", "auc_sd", "balanced_accuracy"]]
+          .to_string(index=False, float_format=lambda v: f"{v:.3f}"))
+
+    print("[4/5] group contrasts")
+    con = group_contrasts(df, feats)
+    con.to_csv(outdir / "contrasts.csv", index=False)
+    if not con.empty:
+        top = con.head(12)
+        print(top[["feature", "mean_ad", "mean_control", "cohens_d",
+                   "p_fdr", "significant_fdr_05"]]
+              .to_string(index=False, float_format=lambda v: f"{v:.4f}"))
+        n_sig = int(con["significant_fdr_05"].sum())
+        print(f"      {n_sig}/{len(con)} features significant at FDR 0.05")
+
+    print("[5/5] fitting final model for interpretation")
+    imp = fit_and_explain(df, feats)
+    imp.to_csv(outdir / "importance.csv", index=False)
+    cols = [c for c in ("feature", "group", "coefficient", "impurity_importance",
+                        "perm_importance") if c in imp.columns]
+    print(imp.head(12)[cols].to_string(index=False, float_format=lambda v: f"{v:.4f}"))
+
+    print(f"\nwrote 5 csv files to {outdir}")
+    if "demo" in str(corpus):
+        print("\nREMINDER: this is synthetic data. The group differences were "
+              "generated by hand.\nIt verifies the pipeline; it is not a result.")
+    return 0
+
+
+if __name__ == "__main__":
+    raise SystemExit(main())
