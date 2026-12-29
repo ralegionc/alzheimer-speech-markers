@@ -1,165 +1,85 @@
-# Alzheimer Speech Markers
+# Can you hear Alzheimer's in the way someone talks?
 
-Detecting Alzheimer's disease from spontaneous speech, built around
-interpretable clinical features rather than a black-box text classifier.
+Alzheimer's disease affects language early on. People still speak fluently, but they say less. Instead of "the boy is taking a cookie from the jar" you might hear "he's getting that thing there". They pause more, repeat themselves and use fewer different words.
 
-Input is CHAT-format transcripts of the Cookie Theft picture description task
-(DementiaBank Pitt corpus). Output is a feature table, cross-validated scores, a
-feature-group ablation, and per-feature group contrasts with effect sizes.
+This project turns a written record of someone speaking into measurements of exactly those things, and then trains a simple model on them.
 
-## Why this design
+**One thing first: I don't have results on real patients yet.** The recordings of real patients are protected, and a student needs a supervisor to request them. So what you'll find here is the complete, tested tool and a set of made-up transcripts to run it on.
 
-Language degrades early in Alzheimer's, often before standard cognitive tests
-move. The specific pattern is well characterised: speech stays fluent and
-grammatical while carrying steadily less information. Speakers substitute
-pronouns and indefinite terms ("that thing", "the stuff") for specific nouns,
-narrow their vocabulary, and produce more self-corrections and pauses.
+This is a research tool. It can't diagnose anyone.
 
-Most published pipelines feed raw transcripts to a transformer and report an
-accuracy. That works on one corpus and tells you nothing about mechanism, so it
-neither transfers to a new corpus nor tells a clinician anything actionable.
-This project inverts the priority: build the features that encode the known
-mechanism, check they carry real signal, and only then ask whether a black-box
-model adds anything on top.
+## The test behind it
 
-Three things get taken seriously that usually do not:
+Doctors have used the same task for decades. They show you a drawing called the *Cookie Theft picture*: a boy on a wobbly stool steals cookies while the sink overflows behind his mother. Then they ask you to describe it.
 
-**Content scoring.** `src/features/information_units.py` implements the Boston
-Diagnostic Aphasia Examination content-unit scheme for the Cookie Theft
-picture: a fixed inventory of subjects, places, objects and actions, scored
-leniently on wording and strictly on structure (an action needs its agent and
-predicate in the same utterance, and negation suppresses it). Content-unit
-count, and especially units per 100 words, is one of the strongest single
-discriminators in the literature, and unlike an embedding it means something.
+It's a clever test, because everybody describes the same scene. You know what *should* be mentioned.
 
-**Length control.** Word count differs between groups and is the easiest thing
-for a model to latch onto. Raw type-token ratio falls mechanically as a sample
-gets longer, so a model using it can learn "controls talk more" while appearing
-to measure language. Every lexical measure here is length-robust (MATTR,
-Honore's R, Brunet's W), sample length is kept as an explicit feature so its
-contribution is auditable, and the pipeline always fits a **length-only
-baseline** that the real model has to beat.
+## How it works
 
-**Participant grouping.** Pitt followed many participants across several annual
-visits, so the same person appears in multiple files. Splitting by file leaks a
-speaker's idiolect from train to test and inflates accuracy substantially. Every
-split is a `StratifiedGroupKFold` grouped by participant id.
+**1. Read the transcript.** These come in a format called CHAT, full of little codes. `&uh` is a filler word, `(..)` is a pause, and `[/]` means the person repeated themselves. Other programs often throw the codes away. I count them first, since they're part of the evidence, and only then strip them out to get clean text.
 
-## Run it
+**2. Measure.** I calculate seven groups of features:
 
-Nothing here needs the real corpus to run. The synthetic generator produces
-CHAT files in the Pitt format so the whole pipeline is exercisable immediately.
+| Group | For example |
+|---|---|
+| Length | how many words |
+| Vocabulary | how many *different* words |
+| Grammar | pronouns compared with nouns |
+| Emptiness | words like "thing" and "stuff" |
+| Stumbles | fillers, repeats, pauses |
+| Content | how many of the picture's details were mentioned |
+| Timing | words per minute |
+
+**3. Train a model** to tell the two groups apart. Then I take groups of features away one at a time to see which ones matter.
+
+## Three traps, and how I avoid them
+
+**Talking less isn't the same as talking differently.** If patients say fewer words, a model could just count words and look clever. So I always train a second model that knows *only* the length. The real one has to beat it.
+
+**Vocabulary shrinks as you talk.** The share of different words drops the longer you speak, because you repeat "the" and "and". So I use measures designed not to depend on length. One of them slides a window of fixed size over the text and averages the result.
+
+**The same person on both sides.** Many people were recorded several times over the years. If one recording is used for training and another for testing, the model can recognise the *person* instead of the disease. I keep all recordings of a person on the same side.
+
+## A second study, on public data
+
+While real patient data is out of reach, there's a question I can work on with public records. One study claimed that US president Ronald Reagan's language declined during his years in office, long before his diagnosis. Another said this could be an illusion, because reporters had changed the way they asked questions.
+
+The code separates the president's words from the reporters' and tests each measure with and without taking the questions into account. The plan is in [PRESIDENTIAL.md](PRESIDENTIAL.md).
+
+## Try it yourself
 
 ```bash
+git clone https://github.com/ralegionc/alzheimer-speech-markers
+cd alzheimer-speech-markers
 pip install -r requirements.txt
 python -m spacy download en_core_web_sm
 python -m src.data.make_demo_corpus data/demo
-python tests/test_parser.py
 python scripts/run_pipeline.py --corpus data/demo --out results/demo
 ```
 
-Then, once you have DementiaBank access (see [DATA_ACCESS.md](DATA_ACCESS.md)):
+This makes the fake transcripts and runs every step. You'll see a nearly perfect score. **Don't be impressed.** I wrote the differences into the fake data myself. It only shows that the parts work together.
 
-```bash
-python scripts/run_pipeline.py --corpus data/raw/Pitt --out results/pitt
-```
+On real data, other studies usually get a score of 0.80 to 0.88, where 0.5 is guessing and 1 is perfect. If I ever see more than 0.95, I'll look for a mistake first.
 
-**The demo numbers are not results.** The generator writes the group
-differences in by hand, so a classifier separates them trivially. A perfect AUC
-there confirms the parser, features, splitting and metrics work end to end, and
-confirms nothing about Alzheimer's disease.
+## What it can't do
 
-## Layout
+- **It only knows this one picture.** The list of details to look for is written for the Cookie Theft drawing.
+- **It looks for words, not meaning.** If someone describes a detail in an unusual way, it may miss it.
+- **It works from text.** Listening to the sound itself would measure pauses better. I haven't built that.
 
-```
-src/data/chat_parser.py            CHAT/TalkBank parser: annotation counts + clean words
-src/data/make_demo_corpus.py       synthetic Pitt-format corpus for testing
-src/features/information_units.py  BDAE Cookie Theft content scoring
-src/features/linguistic.py         lexical, syntactic, emptiness, disfluency, timing
-src/models/evaluate.py             grouped CV, ablation, contrasts, interpretation
-src/presidential/                  the open-data track (see PRESIDENTIAL.md)
-scripts/run_pipeline.py            Cookie Theft, end to end
-scripts/run_presidential.py        press conferences, end to end
-tests/test_parser.py               55 checks, mostly on the parser
-tests/test_presidential.py         40 checks, incl. planted-artifact rejection
-```
+## Finding your way around the code
 
-The parser is the load-bearing piece. CHAT annotation is dense and most of it is
-signal: `[/]` is a repetition, `[//]` a retracing, `&uh` a filler, `(..)` a
-pause, `xxx` unintelligible speech, `[: word]` a transcriber correction. All of
-it is counted first and stripped second, so disfluency measures stay available
-while lexical measures see clean text. Getting this wrong silently corrupts
-every downstream number, which is why the tests concentrate there.
-
-## Two tracks
-
-**Cookie Theft (DementiaBank).** The main study. Needs controlled access, which
-is granted to established researchers rather than to individuals, so a student
-needs a supervisor to file the request. See [DATA_ACCESS.md](DATA_ACCESS.md).
-
-**Presidential press conferences.** A second study on fully public transcripts,
-needing no agreement and no waiting. It reuses this feature layer to adjudicate
-a live methodological dispute about whether Reagan's language declined during his
-presidency, or whether the reported decline was an artifact of how reporters
-questioned him. See [PRESIDENTIAL.md](PRESIDENTIAL.md).
-
-The second track exists because the first one is gated on institutional access.
-It is not a consolation prize: the confound controls it required are the same
-ones the Cookie Theft analysis needs, and the shared code is stronger for having
-been used twice.
-
-## Feature groups
-
-| Group | Contents |
+| File | What it does |
 |---|---|
-| `length` | word and utterance counts, mean and SD utterance length |
-| `lexical` | MATTR, Honore's R, Brunet's W, hapax ratio, word length |
-| `syntactic` | propositional idea density, pronoun/noun ratio, subordination |
-| `emptiness` | indefinite terms, light verbs, content units per 100 words |
-| `disfluency` | fillers, repetitions, retracings, pauses, trailing off |
-| `content` | BDAE information units by category, and first-action position |
-| `timing` | speech rate and mean utterance duration from media bullets |
+| `src/data/chat_parser.py` | Reads the transcripts and their codes |
+| `src/features/information_units.py` | Checks which picture details were mentioned |
+| `src/features/linguistic.py` | All the other measurements |
+| `src/models/evaluate.py` | Trains and tests fairly |
+| `src/presidential/` | The study of presidents |
+| `tests/` | Almost 100 checks |
 
-POS-dependent features use spaCy when available and fall back to closed-class
-word lists otherwise. The fallback is accurate for pronouns, determiners and
-prepositions (effectively closed classes in English) and crude for content
-words. `has_spacy` records which path ran, so runs are never silently
-incomparable.
+Start with `chat_parser.py`. If the reading goes wrong, every number after it is wrong too.
 
-## Expected real-world performance
+## Want the details?
 
-Transcript-only AD versus control on Pitt: roughly **0.80 to 0.88 AUC** in the
-published literature. Treat anything above 0.95 as a leak and check participant
-grouping first.
-
-Report on the age-and-sex-matched ADReSS set rather than raw Pitt. The AD group
-in Pitt is older, so part of any raw-Pitt result is demographic confound.
-
-## Where the open problem is
-
-Case versus control is a solved benchmark and a crowded one. The genuinely open
-question is **predicting rate of future decline from baseline speech**. Pitt is
-longitudinal, with participants recorded across multiple visits and MMSE
-recorded at each, which makes the following tractable:
-
-1. Extract features per visit, fit a per-participant MMSE trajectory.
-2. Ask whether baseline speech features predict the slope, not just the level.
-3. Test the cognitive reserve prediction directly: whether high-education
-   participants decline faster once they cross the impairment threshold.
-
-The parser already surfaces `mmse`, `age`, `education` and visit-bearing
-filenames, so the data model supports this without changes. Longitudinal speech
-data is thin everywhere, which is exactly why the question is still open.
-
-## Limitations
-
-- Information-unit scoring is lexical matching, not semantic parsing. It will
-  miss a paraphrase that no synonym set anticipates, and the inventory is
-  specific to the Cookie Theft picture.
-- Idea density without spaCy is a suffix heuristic and should not be compared
-  across runs with different tagging paths.
-- Transcript pause markers depend on transcriber judgement. Signal-derived pause
-  timing from the audio is more reliable; `librosa` and `soundfile` are in the
-  requirements for that layer, which is not yet implemented.
-- This is a research instrument. It is not a diagnostic and must not be
-  presented as one.
+The [technical write-up](docs/TECHNICAL.md) explains each choice, and [DATA_ACCESS.md](DATA_ACCESS.md) says how to request the real data.
