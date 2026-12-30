@@ -9,7 +9,7 @@ import pandas as pd
 
 from src.features.linguistic import extract_features
 from src.presidential.parse import (
-    OTHER, PRESIDENT, REPORTER, PressConference, parse_dir,
+    OTHER, PRESIDENT, QA, REPORTER, PressConference, parse_dir,
 )
 
 # Kept for the topic-drift proxy. Closed-class words carry no topic, so they are
@@ -37,9 +37,15 @@ def _top_content_words(words: list[str], k: int = 40) -> str:
 def conference_row(
     pc: PressConference,
     use_spacy: bool = True,
+    segment: str | None = QA,
 ) -> dict[str, object]:
-    """Feature row for one conference: speaker-side features plus context."""
-    tr = pc.to_transcript()
+    """Feature row for one conference: speaker-side features plus context.
+
+    ``segment`` defaults to spontaneous answers only. Pass ``None`` to include
+    prepared remarks, which is useful for showing what difference they make but
+    not for the trend analysis.
+    """
+    tr = pc.to_transcript(segment=segment)
 
     # Content units are Cookie Theft specific and meaningless here.
     fs = extract_features(
@@ -63,7 +69,15 @@ def conference_row(
         "n_questions": float(pc.n_questions),
         "question_words": float(pc.reporter_words),
         "mean_question_words": pc.mean_question_words,
-        "answer_words": float(pc.president_words),
+        # answer_words counts spontaneous speech only, matching the features.
+        # The prepared statement is reported separately so a change in how much
+        # was read aloud shows up as a covariate instead of hiding in the
+        # outcome.
+        "answer_words": float(pc.qa_words),
+        "opening_words": float(pc.opening_words),
+        "opening_share": pc.opening_share,
+        "total_president_words": float(pc.president_words),
+        "n_qa_turns": float(len(pc.qa_turns)),
         "mean_answer_words": pc.mean_answer_words,
         "n_other_turns": float(len(pc.speaker_turns(OTHER))),
         "other_words": float(sum(t.n_words for t in pc.speaker_turns(OTHER))),
@@ -76,14 +90,20 @@ def build_presidential_dataset(
     cache_dir: str | Path,
     use_spacy: bool = True,
     min_president_words: int = 500,
+    segment: str | None = QA,
     pattern: str = "*.html",
 ) -> pd.DataFrame:
     """Parse cached pages and return one row per conference.
 
-    Conferences where the President said less than ``min_president_words`` are
-    dropped. Short exchanges (a two-question doorstep, a joint appearance where
-    someone else did the talking) make rate features unstable and are not
-    comparable to a full news conference.
+    Conferences where the President spoke less than ``min_president_words``
+    spontaneously are dropped. Short exchanges (a two-question doorstep, a joint
+    appearance where someone else did the talking) make rate features unstable
+    and are not comparable to a full news conference.
+
+    The threshold counts Q&A words, not total words, because the features are
+    built from Q&A. A conference that is a long prepared statement with three
+    questions after it would otherwise pass on its statement length and then
+    yield unstable features from very little spontaneous speech.
     """
     confs = parse_dir(cache_dir, pattern=pattern)
     if not confs:
@@ -94,14 +114,15 @@ def build_presidential_dataset(
         if pc.conf_date is None:
             skipped += 1
             continue
-        if pc.president_words < min_president_words:
+        spoken = pc.qa_words if segment == QA else pc.president_words
+        if spoken < min_president_words:
             skipped += 1
             continue
-        rows.append(conference_row(pc, use_spacy=use_spacy))
+        rows.append(conference_row(pc, use_spacy=use_spacy, segment=segment))
 
     if skipped:
         print(f"  skipped {skipped} conference(s): no date or under "
-              f"{min_president_words} presidential words")
+              f"{min_president_words} spontaneous presidential words")
     if not rows:
         raise ValueError("no usable conferences after filtering")
 

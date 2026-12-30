@@ -15,10 +15,10 @@ is a specification choice, so this module fits the specifications side by side
 rather than picking one:
 
 ``raw``        feature ~ time
-``+length``    feature ~ time + answer length          (length confounds vocabulary counts)
-``+reporter``  feature ~ time + answer length + question length + number of questions
+``+length``    feature ~ time + log(answer length)     (counts grow sublinearly with length)
+``+reporter``  feature ~ time + log(answer length) + question length + question count
 ``+topic``     adds lexical dissimilarity from the first conference, a crude proxy
-               for shifting subject matter
+               for shifting subject matter, and prepared-statement length
 
 A trend that holds across all four is a claim about the speaker. One that
 vanishes at ``+length`` was a counting artifact. One that vanishes at
@@ -57,11 +57,21 @@ DEFAULT_TARGETS = [
     "hapax_ratio",
 ]
 
+# Length is controlled on the LOG scale. Vocabulary counts grow sublinearly
+# with sample size (Heaps' law), so a linear control is mis-specified and leaves
+# a length-driven trend partly uncorrected. This is not a cosmetic choice: on
+# the real transcripts, a linear control made George H.W. Bush appear to decline
+# at Reagan's rate and erased the difference between them, while the log control
+# shows Bush flat and the Reagan-Bush difference significant. The specification
+# decided the answer, so it is pinned here and `+length_linear` is kept so the
+# two can be compared rather than argued about.
 SPECIFICATIONS: dict[str, list[str]] = {
     "raw": [],
-    "+length": ["answer_words"],
-    "+reporter": ["answer_words", "question_words", "n_questions"],
-    "+topic": ["answer_words", "question_words", "n_questions", "topic_drift"],
+    "+length_linear": ["answer_words"],
+    "+length": ["log_answer_words"],
+    "+reporter": ["log_answer_words", "question_words", "n_questions"],
+    "+topic": ["log_answer_words", "question_words", "n_questions",
+               "topic_drift", "opening_words"],
 }
 
 
@@ -141,6 +151,12 @@ def add_context_covariates(df: pd.DataFrame) -> pd.DataFrame:
     df["years"] = df.groupby("speaker")["date"].transform(
         lambda s: (s - s.min()).dt.days / 365.25
     )
+
+    # Log length, for the reason given at SPECIFICATIONS.
+    if "answer_words" in df.columns:
+        df["log_answer_words"] = np.log(
+            pd.to_numeric(df["answer_words"], errors="coerce").clip(lower=1)
+        )
 
     # Lexical dissimilarity from the speaker's own first conference: a crude
     # proxy for topic change over a term. It cannot separate "new subjects" from
@@ -309,19 +325,33 @@ def describe_confounds(df: pd.DataFrame) -> pd.DataFrame:
     rows = []
     for speaker, g in df.groupby("speaker", sort=False):
         for var in ("question_words", "n_questions", "answer_words",
-                    "mean_question_words", "topic_drift"):
+                    "mean_question_words", "topic_drift", "opening_words",
+                    "opening_share"):
             if var not in g.columns:
                 continue
             d = pd.concat([pd.to_numeric(g[var], errors="coerce").rename("_y"),
                            g["years"]], axis=1).dropna()
             if len(d) < 6 or d["years"].std(ddof=0) == 0:
                 continue
-            fit = sm.OLS(d["_y"], sm.add_constant(d[["years"]])).fit()
+            if d["_y"].std(ddof=0) == 0:
+                # A constant variable has no trend. Regressing on it yields a
+                # zero slope with a degenerate p-value, which was being
+                # reported as a significant trend: a false alarm that would
+                # send someone controlling for something that never moved.
+                rows.append({
+                    "speaker": str(speaker), "confound": var,
+                    "slope_per_year": 0.0, "p": float("nan"),
+                    "trends": False, "n": int(len(d)), "constant": True,
+                })
+                continue
+            with warnings.catch_warnings():
+                warnings.simplefilter("ignore")
+                fit = sm.OLS(d["_y"], sm.add_constant(d[["years"]])).fit()
             rows.append({
                 "speaker": str(speaker), "confound": var,
                 "slope_per_year": float(fit.params["years"]),
                 "p": float(fit.pvalues["years"]),
                 "trends": bool(fit.pvalues["years"] < 0.05),
-                "n": int(fit.nobs),
+                "n": int(fit.nobs), "constant": False,
             })
     return pd.DataFrame(rows)

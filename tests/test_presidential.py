@@ -131,8 +131,14 @@ def test_transcript_conversion() -> None:
     tr = pc.to_transcript()
 
     pres_words = tr.words(PRESIDENT)
-    check("budget" in pres_words, "president words extracted")
-    check("inflation" in pres_words, "second answer included")
+    # to_transcript() defaults to spontaneous speech, so the pre-question
+    # paragraph counts as prepared remarks and is excluded. See
+    # test_opening_statement_separation for why that default is right.
+    check("inflation" in pres_words, "spontaneous answer included")
+    check("budget" not in pres_words,
+          "pre-question remarks excluded from the default transcript")
+    check("budget" in pc.to_transcript(segment=None).words(PRESIDENT),
+          "prepared remarks available when explicitly requested")
     # The reporter's words must stay out of the president's feature vector.
     check("what" not in pres_words or "mr" not in pres_words,
           "question text excluded from president words")
@@ -258,12 +264,226 @@ def test_politeness_guard() -> None:
         check(False, f"delay guard: expected PolitenessError, got {type(e).__name__}")
 
 
+
+
+def test_opening_statement_separation() -> None:
+    """Prepared remarks must be split off from spontaneous answers."""
+    print("prepared statement separation")
+    from src.presidential.parse import OPENING, PRESIDENT, QA, parse_file, parse_html
+
+    # Structural rule: everything before the first question is prepared.
+    html = """<div class="field-docs-content">
+    <p>THE PRESIDENT. I have a statement on the budget proposal.</p>
+    <p>It continues here with more prepared material.</p>
+    <p>Q. Mr. President, what about inflation?</p>
+    <p>THE PRESIDENT. Inflation has moderated this year.</p>
+    <p>Q. And unemployment?</p>
+    <p>THE PRESIDENT. Unemployment is falling steadily.</p>
+    </div>"""
+    pc = parse_html(html)
+    eq(len(pc.opening_turns), 1, "prepared remarks merged into one opening turn")
+    eq(len(pc.qa_turns), 2, "two spontaneous answers")
+    check("budget proposal" in pc.opening_turns[0].text, "statement text in opening")
+    check(all("Inflation" in t.text or "Unemployment" in t.text
+              for t in pc.qa_turns), "answers land in Q&A")
+    check(pc.opening_words > 0 and pc.qa_words > 0, "both word counts populated")
+    eq(pc.president_words, pc.opening_words + pc.qa_words,
+       "segments partition the president's words")
+
+    # A conference with no statement has no opening.
+    html2 = """<div class="field-docs-content">
+    <p>Q. Mr. President, a question to start?</p>
+    <p>THE PRESIDENT. Here is my answer.</p>
+    </div>"""
+    pc2 = parse_html(html2)
+    check(not pc2.has_opening, "no prepared remarks when questions come first")
+    eq(len(pc2.qa_turns), 1, "the answer is spontaneous")
+
+    # A spoken handoff ends the opening even without an intervening question,
+    # and the sentence containing it stays in the prepared remarks.
+    html3 = """<div class="field-docs-content">
+    <p>THE PRESIDENT. A brief statement first.</p>
+    <p>THE PRESIDENT. That is all I have, so I will take your questions.</p>
+    <p>THE PRESIDENT. Something said after the handoff.</p>
+    </div>"""
+    pc3 = parse_html(html3)
+    eq([t.segment for t in pc3.speaker_turns(PRESIDENT)],
+       [OPENING, OPENING, QA],
+       "handoff closes the opening for what follows, not for itself")
+
+    # Features must be built from spontaneous speech only by default.
+    tr_qa = pc.to_transcript()
+    tr_all = pc.to_transcript(segment=None)
+    check(len(tr_all.words(PRESIDENT)) > len(tr_qa.words(PRESIDENT)),
+          "default transcript excludes prepared remarks")
+    check("budget" not in tr_qa.words(PRESIDENT),
+          "statement vocabulary absent from the default transcript")
+    check("budget" in tr_all.words(PRESIDENT),
+          "statement vocabulary present when explicitly requested")
+    # Reporter turns survive either way: the covariates need the question side.
+    check(len(tr_qa.words("INV")) > 0, "question side retained for covariates")
+
+    # On the real fixture the opening is a substantial share, which is the
+    # reason this separation matters at all.
+    if FIXTURE.exists():
+        real = parse_file(FIXTURE)
+        check(real.opening_words > 100,
+              f"real page has a real prepared statement ({real.opening_words} words)")
+        check(real.qa_words > real.opening_words,
+              "spontaneous speech is the larger part")
+        check(0.0 < real.opening_share < 0.5,
+              f"opening share plausible (got {real.opening_share:.2f})")
+
+
+def test_dataset_uses_spontaneous_speech() -> None:
+    print("dataset wiring for prepared remarks")
+    import tempfile
+
+    from src.presidential.dataset import build_presidential_dataset
+    from src.presidential.make_demo_pages import write_demo_pages
+
+    with tempfile.TemporaryDirectory() as td:
+        write_demo_pages(td, n_conferences=10, seed=5)
+        df = build_presidential_dataset(td, use_spacy=False)
+
+        for col in ("opening_words", "opening_share", "total_president_words",
+                    "answer_words", "n_qa_turns"):
+            check(col in df.columns, f"{col} present in the table")
+
+        # answer_words is the spontaneous count, so it must not exceed the total.
+        check(bool((df["answer_words"] <= df["total_president_words"]).all()),
+              "spontaneous words never exceed total words")
+        check(bool((df["opening_words"] > 0).any()),
+              "demo pages contain prepared statements to exclude")
+        check(bool((df["answer_words"] > 0).all()),
+              "every retained conference has spontaneous speech")
+
+
+def test_conference_classification() -> None:
+    print("conference kind classification")
+    from src.presidential.discover import (
+        JOINT, SOLO, SPECIAL, classify, read_manifest, write_manifest, Record,
+    )
+
+    cases = [
+        ("The President's News Conference", SOLO),
+        ("The President's News Conference in Toronto, Canada", SOLO),
+        ("The President's News Conference on the Persian Gulf Crisis", SOLO),
+        ("The President's News Conference Following the Houston Economic Summit", SOLO),
+        ("The President's News Conference With President Mitterrand of France", JOINT),
+        # The adjective is the trap: a bare "with president" pattern misses
+        # "With French President", and those conferences then pool with the
+        # solo ones.
+        ("The President's News Conference With French President Francois Mitterrand",
+         JOINT),
+        ("Joint News Conference of the President and Prime Minister Brian Mulroney",
+         JOINT),
+        ("The President's News Conference With Soviet President Mikhail Gorbachev",
+         JOINT),
+        ("The President's News Conference With the Regional Reporters Association",
+         SPECIAL),
+        ("The President's News Conference Before Foreign Correspondents", SPECIAL),
+    ]
+    for title, want in cases:
+        eq(classify(title), want, f"classify {title[:50]!r}")
+
+    # Manifest round-trip, including the kind filter.
+    import tempfile
+
+    recs = [
+        Record("https://x/a", "Jan 29, 1981", "A", SOLO, "reagan"),
+        Record("https://x/b", "Feb 06, 1989", "B", JOINT, "bush"),
+        Record("https://x/c", "Mar 07, 1989", "C", SOLO, "bush"),
+    ]
+    with tempfile.TemporaryDirectory() as td:
+        path = write_manifest(recs, f"{td}/m.csv")
+        eq(read_manifest(path, kinds={SOLO}), ["https://x/a", "https://x/c"],
+           "kind filter selects only solo")
+        eq(len(read_manifest(path)), 3, "no filter returns everything")
+
+
+def test_topic_headings_and_named_reporters() -> None:
+    """Editorial headings and named follow-up questioners."""
+    print("topic headings / named reporters")
+    from src.presidential.parse import (
+        OTHER, PRESIDENT, QA, REPORTER, _is_topic_heading, parse_html,
+    )
+
+    # Headings are recognised by shape: short, unpunctuated, capitalised.
+    for heading in ("The National Economy", "U.S. Relations with Iran",
+                    "Reductions in Federal Spending"):
+        check(_is_topic_heading(heading), f"heading detected: {heading!r}")
+    for not_heading in ("Four o'clock.", "Well, I am not thinking of revenge.",
+                        "THE PRESIDENT. Yes.", "Q. And unemployment?",
+                        "I think that the United States will honor the "
+                        "obligations it has entered into"):
+        check(not _is_topic_heading(not_heading),
+              f"speech not treated as a heading: {not_heading[:40]!r}")
+
+    html = """<div class="field-docs-content">
+    <p>The President. I have a brief opening statement.</p>
+    <p>The National Economy</p>
+    <p>Spending must come down, and we have begun that work today.</p>
+    <p>Now I'll be happy to take your questions. Helen [Helen Thomas, United Press International].</p>
+    <p>U.S. Relations with Iran</p>
+    <p>Q. Mr. President, will your policy toward Iran be one of revenge?</p>
+    <p>The President. I am certainly not thinking of revenge.</p>
+    <p>Ms. Thomas. Could you follow up on the hostages?</p>
+    <p>The President. We will honor our obligations.</p>
+    <p>Mr. Speakes. That is all the time we have.</p>
+    </div>"""
+    pc = parse_html(html)
+
+    eq(len(pc.headings), 2, "both editorial headings captured")
+    check("The National Economy" in pc.headings, "heading recorded")
+    all_text = " ".join(t.text for t in pc.turns)
+    check("National Economy" not in all_text,
+          "heading text kept out of every speaker's words")
+    check("Relations with Iran" not in all_text,
+          "second heading kept out of the turns")
+
+    # A journalist introduced in brackets is a reporter on her follow-up, while
+    # the press secretary is not.
+    rep_attrs = [t.attribution for t in pc.speaker_turns(REPORTER) if t.attribution]
+    oth_attrs = [t.attribution for t in pc.speaker_turns(OTHER)]
+    check(any("Thomas" in a for a in rep_attrs),
+          f"named journalist counted as a reporter (got {rep_attrs})")
+    check(any("Speakes" in a for a in oth_attrs),
+          f"press secretary stays a third party (got {oth_attrs})")
+
+    # The President's words must contain neither the aide's nor the reporter's.
+    pres = " ".join(t.text for t in pc.speaker_turns(PRESIDENT))
+    check("time we have" not in pres, "aide speech not credited to the President")
+    check("follow up on the hostages" not in pres,
+          "reporter follow-up not credited to the President")
+
+    # A question's opening clause must not be eaten as a false attribution.
+    html2 = """<div class="field-docs-content">
+    <p>Q. Mr. President, a first question?</p>
+    <p>The President. An answer.</p>
+    <p>Q. If I could just follow that up: what about the arms control report?</p>
+    <p>The President. Another answer.</p>
+    </div>"""
+    pc2 = parse_html(html2)
+    qs = pc2.speaker_turns(REPORTER)
+    eq(len(qs), 2, "two questions parsed")
+    check("If I could just follow that up" in qs[1].text,
+          f"question clause retained, not stripped as a name (got {qs[1].text[:60]!r})")
+    check(all(a is None or "follow" not in a.lower()
+              for a in [q.attribution for q in qs]),
+          "no question clause recorded as an attribution")
+
+
 def main() -> int:
     for fn in (
         test_parse_real_page,
         test_turn_merging,
         test_speaker_variants,
         test_transcript_conversion,
+        test_conference_classification,
+        test_topic_headings_and_named_reporters,
+        test_opening_statement_separation,
+        test_dataset_uses_spontaneous_speech,
         test_fdr_tolerates_undefined_tests,
         test_politeness_guard,
         test_planted_artifact_is_rejected,

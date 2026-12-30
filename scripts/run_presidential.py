@@ -27,6 +27,9 @@ sys.path.insert(0, str(ROOT))
 import pandas as pd  # noqa: E402
 
 from src.presidential.dataset import build_presidential_dataset  # noqa: E402
+from src.presidential.discover import (  # noqa: E402
+    discover, read_manifest as read_csv_manifest, write_manifest,
+)
 from src.presidential.fetch import (  # noqa: E402
     DEFAULT_USER_AGENT, discover_from_saved_search, fetch_documents,
     read_manifest,
@@ -51,6 +54,14 @@ def main() -> int:
                     help="saved search-results HTML to extract document URLs from")
     ap.add_argument("--print-urls", action="store_true",
                     help="print discovered URLs and exit without fetching")
+    ap.add_argument("--discover", nargs="+", metavar="PRESIDENT",
+                    help="search the site for these presidents' news "
+                         "conferences and write a manifest (e.g. reagan bush)")
+    ap.add_argument("--manifest-csv", default="data/manifests/news_conferences.csv",
+                    help="classified manifest written/read by --discover")
+    ap.add_argument("--kinds", nargs="+", default=["solo"],
+                    help="conference kinds to use: solo, joint_leader, "
+                         "special_audience")
     ap.add_argument("--user-agent", default=DEFAULT_USER_AGENT)
     ap.add_argument("--max-downloads", type=int, default=None)
     ap.add_argument("--no-spacy", action="store_true")
@@ -69,6 +80,21 @@ def main() -> int:
 
     # --- optional discovery
     urls: list[str] = []
+    manifest_csv = _resolve(args.manifest_csv)
+    if args.discover:
+        recs = []
+        for who in args.discover:
+            print(f"discovering {who} news conferences")
+            recs.extend(discover(who, user_agent=args.user_agent))
+        write_manifest(recs, manifest_csv)
+        from collections import Counter
+        print(f"  wrote {len(recs)} rows to {manifest_csv}")
+        print(f"  kinds: {dict(Counter(r.kind for r in recs))}")
+    if manifest_csv.exists() and not args.manifest:
+        picked = read_csv_manifest(manifest_csv, kinds=set(args.kinds))
+        urls += picked
+        print(f"manifest: {len(picked)} conference(s) of kind "
+              f"{', '.join(args.kinds)}")
     if args.from_saved_search:
         urls = discover_from_saved_search(_resolve(args.from_saved_search))
         print(f"discovered {len(urls)} document URLs")
